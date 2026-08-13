@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 
@@ -26,11 +27,95 @@ class ProcessInspectionError(RuntimeError):
 
 PROCESS_ERRORS = (psutil.Error, OSError, TypeError, ValueError)
 
+# One full process-table scan costs tens of ms per process on Windows, where
+# cwd/cmdline each read the target PEB. The panel polls several endpoints that
+# all need the same answer, so scans are shared for a short window instead of
+# repeated per caller.
+SNAPSHOT_TTL_SECONDS = 1.5
+_SNAPSHOT_CACHE: tuple[float, object, tuple[dict, ...]] | None = None
+_SNAPSHOT_GUARD = threading.Lock()
+
+
+def invalidate_process_snapshots() -> None:
+    """Drop the cached scan so the next read re-enumerates."""
+    global _SNAPSHOT_CACHE
+    with _SNAPSHOT_GUARD:
+        _SNAPSHOT_CACHE = None
+
+
+def _is_candidate_info(info: object) -> bool:
+    """True when a process could be a managed interpreter.
+
+    Only the cheap `name` attribute is consulted. A process that does not
+    report a name is kept as a candidate rather than dropped, so the deeper
+    cwd/cmdline check stays authoritative and callers supplying partial
+    process objects are not silently filtered out.
+    """
+    if not isinstance(info, dict):
+        return True
+    if "name" not in info:
+        return True
+    name = info.get("name")
+    if not name:
+        return True
+    return "python" in str(name).lower()
+
+
+def _scan_process_snapshots() -> tuple[dict, ...]:
+    """Enumerate managed-process candidates.
+
+    Reading cwd/cmdline opens each process and reads its PEB, which dominates
+    the scan (measured ~10s for both attributes across ~430 Windows
+    processes). Managed processes are always interpreters running a project
+    script, so a cheap name pass narrows the set first and the expensive
+    attributes are fetched only for those few candidates.
+    """
+    snapshots = []
+    try:
+        candidates = [
+            process
+            for process in psutil.process_iter(attrs=("pid", "name"), ad_value=None)
+            if _is_candidate_info(getattr(process, "info", None))
+        ]
+    except (psutil.Error, OSError) as exc:
+        raise ProcessInspectionError(
+            "无法读取系统进程列表；Linux 容器请确认 /proc 已挂载，"
+            "macOS/Windows 请重新安装 requirements.txt 中的 psutil"
+        ) from exc
+    for process in candidates:
+        snapshot = _process_snapshot(process)
+        if snapshot is not None:
+            snapshots.append(snapshot)
+    return tuple(snapshots)
+
+
+def process_snapshots(*, max_age: float | None = None) -> tuple[dict, ...]:
+    """Return process snapshots, reusing a recent scan when one is available.
+
+    Concurrent callers share a single scan: the lock is held across the
+    enumeration so that request threads arriving together wait for one result
+    rather than each starting its own scan.
+    """
+    global _SNAPSHOT_CACHE
+    ttl = SNAPSHOT_TTL_SECONDS if max_age is None else max_age
+    # Keyed on the enumerator itself so that replacing psutil.process_iter
+    # (tests, fakes) never serves results captured from the previous source.
+    source = psutil.process_iter
+    with _SNAPSHOT_GUARD:
+        cached = _SNAPSHOT_CACHE
+        if cached is not None and ttl > 0:
+            captured_at, cached_source, snapshots = cached
+            if cached_source is source and (time.monotonic() - captured_at) < ttl:
+                return snapshots
+        snapshots = _scan_process_snapshots()
+        _SNAPSHOT_CACHE = (time.monotonic(), source, snapshots)
+        return snapshots
+
 
 def _process_snapshot(process) -> dict | None:
     try:
         info = getattr(process, "info", None)
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or "cwd" not in info or "cmdline" not in info:
             info = process.as_dict(
                 attrs=("pid", "cwd", "cmdline", "create_time"),
                 ad_value=None,
@@ -109,38 +194,29 @@ def _format_elapsed(seconds: float) -> str:
 def find_managed_processes(
     root: str | os.PathLike[str],
     script_names: tuple[str, ...] | list[str],
+    *,
+    max_age: float | None = None,
 ) -> list[dict]:
     found = []
     now = time.time()
-    try:
-        iterator = psutil.process_iter(
-            attrs=("pid", "cwd", "cmdline", "create_time"),
-            ad_value=None,
+    for snapshot in process_snapshots(max_age=max_age):
+        if not _snapshot_matches(snapshot, root, script_names):
+            continue
+        pid = snapshot["pid"]
+        try:
+            pgid = os.getpgid(pid) if os.name == "posix" else None
+        except OSError:
+            pgid = None
+        created = snapshot.get("create_time")
+        etime = _format_elapsed(now - created) if created is not None else ""
+        found.append(
+            {
+                "pid": pid,
+                "pgid": pgid,
+                "etime": etime,
+                "cmd": " ".join(snapshot["cmdline"])[:240],
+            }
         )
-        for process in iterator:
-            snapshot = _process_snapshot(process)
-            if not snapshot or not _snapshot_matches(snapshot, root, script_names):
-                continue
-            pid = snapshot["pid"]
-            try:
-                pgid = os.getpgid(pid) if os.name == "posix" else None
-            except OSError:
-                pgid = None
-            created = snapshot.get("create_time")
-            etime = _format_elapsed(now - created) if created is not None else ""
-            found.append(
-                {
-                    "pid": pid,
-                    "pgid": pgid,
-                    "etime": etime,
-                    "cmd": " ".join(snapshot["cmdline"])[:240],
-                }
-            )
-    except (psutil.Error, OSError) as exc:
-        raise ProcessInspectionError(
-            "无法读取系统进程列表；Linux 容器请确认 /proc 已挂载，"
-            "macOS/Windows 请重新安装 requirements.txt 中的 psutil"
-        ) from exc
     return sorted(found, key=lambda item: item["pid"])
 
 
@@ -169,7 +245,7 @@ def terminate_managed_processes(
     *,
     grace_seconds: float = 2.0,
 ) -> list[int]:
-    processes = find_managed_processes(root, script_names)
+    processes = find_managed_processes(root, script_names, max_age=0)
     pids = {item["pid"] for item in processes}
     if not pids:
         return []
@@ -204,11 +280,11 @@ def terminate_managed_processes(
 
     deadline = time.monotonic() + max(0.0, grace_seconds)
     while time.monotonic() < deadline:
-        if not find_managed_processes(root, script_names):
+        if not find_managed_processes(root, script_names, max_age=0):
             break
         time.sleep(0.1)
 
-    remaining = find_managed_processes(root, script_names)
+    remaining = find_managed_processes(root, script_names, max_age=0)
     for item in remaining:
         pid = item["pid"]
         try:
